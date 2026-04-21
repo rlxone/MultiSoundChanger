@@ -12,11 +12,11 @@ import MediaKeyTap
 
 // MARK: - Protocols
 
-protocol MediaManagerDelegate: class {
+protocol MediaManagerDelegate: AnyObject {
     func onMediaKeyTap(mediaKey: MediaKey)
 }
 
-protocol MediaManager: class {
+protocol MediaManager: AnyObject {
     func listenMediaKeyTaps()
     func showOSD(volume: Float, chicletsCount: Int)
 }
@@ -26,39 +26,50 @@ protocol MediaManager: class {
 final class MediaManagerImpl: MediaManager {
     private weak var delegate: MediaManagerDelegate?
     private var mediaKeyTap: MediaKeyTap?
-    
+    // Debounce handle for `onAccessibilityNotification`. DistributedNotificationCenter is a
+    // system-wide bus — any local process can post `com.apple.accessibility.api`, which our
+    // handler responds to by tearing down and recreating the CGEventTap. Coalesce bursts
+    // so a flood of spoofed notifications can't force us into a restart loop.
+    private var accessibilityNotificationWork: DispatchWorkItem?
+    private static let accessibilityNotificationDebounce: TimeInterval = 0.5
+
     init(delegate: MediaManagerDelegate) {
         self.delegate = delegate
     }
-    
+
     deinit {
+        // Cancel any still-scheduled accessibility-notification work so a late fire can't
+        // reference a mid-deallocation self. Mirrors AudioManagerImpl.deinit's handling of
+        // pendingApplyItem. Safe in practice because our weak-self capture no-ops when
+        // self is nil, but eliminates the tiny pending work item the runloop would
+        // otherwise hold for up to `accessibilityNotificationDebounce` seconds.
+        accessibilityNotificationWork?.cancel()
         DistributedNotificationCenter.default().removeObserver(self)
     }
-    
+
     // MARK: Public
-    
+
     func listenMediaKeyTaps() {
-        observeMediaKeyOnAccessibiltiyApiChange()
+        observeMediaKeyOnAccessibilityApiChange()
+        acquirePrivileges()
         startMediaKeyTap()
     }
-    
+
     func showOSD(volume: Float, chicletsCount: Int = 16) {
-        guard let manager = OSDManager.sharedManager() as? OSDManager else {
-            return
-        }
-        
+        let manager = OSDManager.sharedManager()
+
         let mouseloc: NSPoint = NSEvent.mouseLocation
         var displayForPoint: CGDirectDisplayID = 0
         var count: UInt32 = 0
-        
+
         if CGGetDisplaysWithPoint(mouseloc, 1, &displayForPoint, &count) != .success {
             Logger.warning(Constants.InnerMessages.getDisplayError)
             displayForPoint = CGMainDisplayID()
         }
-        
-        let image = (volume == 0) ? OSDGraphicSpeakerMuted.rawValue : OSDGraphicSpeaker.rawValue
+
+        let image = (volume == 0) ? OSDGraphic.speakerMuted.rawValue : OSDGraphic.speaker.rawValue
         let volumeStep: Float = 100 / Float(chicletsCount)
-        
+
         manager.showImage(
             Int64(image),
             onDisplayID: displayForPoint,
@@ -69,51 +80,54 @@ final class MediaManagerImpl: MediaManager {
             locked: false
         )
     }
-    
+
     // MARK: Private
-    
+
     private func acquirePrivileges() {
         let trusted = kAXTrustedCheckOptionPrompt.takeUnretainedValue()
         let privOptions = [trusted: true] as CFDictionary
         let accessEnabled = AXIsProcessTrustedWithOptions(privOptions)
-        
+
         if accessEnabled {
             Logger.warning(Constants.InnerMessages.accessEnabled)
         } else {
             Logger.warning(Constants.InnerMessages.accessDenied)
         }
     }
-    
+
     private func startMediaKeyTap() {
-        acquirePrivileges()
-        
         let keys: [MediaKey] = [
             .volumeUp,
             .volumeDown,
             .mute
         ]
-        
+
         mediaKeyTap?.stop()
         mediaKeyTap = MediaKeyTap(delegate: self, for: keys, observeBuiltIn: true)
         mediaKeyTap?.start()
     }
-    
-    private func observeMediaKeyOnAccessibiltiyApiChange() {
-        let notificaion = NSNotification.Name(rawValue: Constants.Notifications.accessibility)
-        
+
+    private func observeMediaKeyOnAccessibilityApiChange() {
+        let notification = NSNotification.Name(rawValue: Constants.Notifications.accessibility)
+
         DistributedNotificationCenter.default().addObserver(
             self,
             selector: #selector(onAccessibilityNotification),
-            name: notificaion,
+            name: notification,
             object: nil
         )
     }
-    
+
     @objc
     private func onAccessibilityNotification(_ aNotification: Notification) {
-        DispatchQueue.main.async { [weak self] in
+        // DistributedNotificationCenter delivers on main; coalesce with a cancellable work
+        // item so a burst only results in one tap restart.
+        accessibilityNotificationWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
             self?.startMediaKeyTap()
         }
+        accessibilityNotificationWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.accessibilityNotificationDebounce, execute: work)
     }
 }
 
